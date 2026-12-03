@@ -15,7 +15,13 @@
     "description": "启用 Releases 附件下载推送（全局总开关）",
     "type": "bool",
     "default": true,
-    "hint": "仅控制附件下载，不会自动下载任何仓库：开启后仍需在各会话对具体仓库执行 gh download <序号>。全局关+仓库开、全局开+仓库关都只正常推送 Releases 文本、不下载；仅全局开+仓库开时，在正常文本推送之外额外下载附件（待发更新达到 2 个时合并为「描述 + 文件」发送，单个更新只发文件）。关闭总开关会立即删除已下载待发送的附件且不补发。"
+    "hint": "全局总开关。开启后，仍需在会话中执行 gh download <序号> 才会下载该仓库附件；下载订阅的仓库不再发普通 Releases 文本，而是按发布时间顺序发送「仓库描述 + 文件」，多个待发更新自动合并，超过条数阈值时分批发送。关闭总开关会立即删除已下载待发送的附件且不补发。"
+  },
+  "download_poll_interval": {
+    "description": "Releases 下载扫描间隔（秒）",
+    "type": "int",
+    "default": 60,
+    "hint": "独立于普通轮询，默认 60 秒、最低 30 秒；越小附件发出越快，但 GitHub API 调用越频繁"
   },
   "download_limit_order": {
     "description": "下载超限时的选取方式",
@@ -41,7 +47,7 @@
     "description": "合并发送条数阈值",
     "type": "int",
     "default": 10,
-    "hint": "合并发送时，待发送消息总数（1 条仓库描述 + 1 个文件各算 1 条）超过该值时，按下面的合并数量与间隔分批发送"
+    "hint": "待发送消息总数（1 条仓库描述 + 1 个文件各算 1 条）超过该值时，按下面的合并数量与间隔分批发送；未超过则一次发完"
   },
   "download_batch_size": {
     "description": "分批发送每批最大条数",
@@ -184,7 +190,7 @@
           "download_enabled": {
             "type": "bool",
             "description": "Releases 下载推送",
-            "hint": "开启后该仓库的新 Release 会下载附件；Releases 文本仍正常推送。也可用 gh download <序号> 单独开关",
+            "hint": "开启后该仓库的新 Release 会下载附件，并按发布时间顺序发送「仓库描述 + 文件」；该仓库不再发普通 Releases 文本。也可用 gh download <序号> 单独开关",
             "default": false
           }
         }

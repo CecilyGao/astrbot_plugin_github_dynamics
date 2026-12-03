@@ -67,7 +67,7 @@ def get_group_id_from_session(session: str) -> str:
     "astrbot_plugin_github_dynamics",
     "CecilyGao",
     "通过 GitHub API 监听用户动态、仓库(Issues/Commits/Releases)及组织项目动态，支持私有仓库，多会话独立订阅与定时推送",
-    "0.1.5",
+    "0.1.6",
     "https://github.com/CecilyGao/astrbot_plugin_github_dynamics",
 )
 class GitHubDynamicsPlugin(Star):
@@ -395,7 +395,7 @@ class GitHubDynamicsPlugin(Star):
         logger.info(
             f"[GitHubDynamics] Releases 下载推送全局开关: "
             f"{'开启' if self._download_enabled_global() else '关闭'}，"
-            f"扫描间隔 {self._download_poll_seconds()} 秒（与轮询间隔一致）"
+            f"扫描间隔 {self._download_poll_seconds()} 秒（独立于普通轮询）"
         )
 
     async def _ensure_all_cursors(self):
@@ -1072,8 +1072,13 @@ class GitHubDynamicsPlugin(Star):
         return bool(self.config.get("download_push_enabled", True))
 
     def _download_poll_seconds(self) -> int:
-        # 下载扫描与普通轮询保持同频，不再单独配置
-        return max(int(self.poll_interval or 0), 60)
+        # 独立下载扫描间隔：优先读 download_poll_interval，默认 60 秒，下限 30 秒。
+        # 普通轮询间隔可能长达 30 分钟，不能直接复用，否则附件会延迟很久才发出。
+        try:
+            value = int(self.config.get("download_poll_interval", 60) or 60)
+        except (TypeError, ValueError):
+            value = 60
+        return max(value, 30)
 
     def _download_limit_order(self) -> str:
         value = str(self.config.get("download_limit_order", "latest") or "latest").strip().lower()
@@ -1312,7 +1317,10 @@ class GitHubDynamicsPlugin(Star):
         for raw_asset in release.get("assets") or []:
             name = str(raw_asset.get("name") or "asset")
             size = int(raw_asset.get("size") or 0)
-            display = self._sanitize_filename(f"{repo.replace('/', '_')}_{name}")
+            # 展示名沿用原始附件名（QQ 里能正确显示 foxhound-windows-x64.zip）；
+            # 本地路径单独加 release id 前缀，避免不同版本的同名附件互相覆盖。
+            display = self._sanitize_filename(name)
+            local_name = self._sanitize_filename(f"{release_id}_{name}")
             status = "pending"
             error = ""
             if size > max_bytes:
@@ -1331,6 +1339,7 @@ class GitHubDynamicsPlugin(Star):
                     "error": error,
                     "sent": False,
                     "display_name": display if status != "skipped" else "",
+                    "local_name": local_name if status != "skipped" else "",
                 }
             )
         item = {
@@ -1381,13 +1390,21 @@ class GitHubDynamicsPlugin(Star):
             await self._save_download_state()
             return
         display = asset.get("display_name") or self._sanitize_filename(
-            f"{item.get('repo', 'repo').replace('/', '_')}_{asset.get('name') or 'asset'}"
+            asset.get("name") or "asset"
+        )
+        local_name = asset.get("local_name") or self._sanitize_filename(
+            f"{item.get('release_id') or 0}_{asset.get('name') or 'asset'}"
         )
         asset["display_name"] = display
-        path = os.path.join(local_dir, display)
+        path = os.path.join(local_dir, local_name)
         tmp_path = path + ".part"
         try:
+            logger.info(
+                f"[GitHubDynamics] 开始下载 {item.get('repo')} {display}"
+                f"（第 {asset['attempts']} 次尝试）"
+            )
             size = await self._fetch_release_asset(asset, tmp_path, self._download_max_bytes())
+            self._validate_downloaded_file(tmp_path, display, int(asset.get("size") or 0))
             os.replace(tmp_path, path)
             if not self._download_enabled_global():
                 # 下载过程中开关被关闭：立即删除文件，不保留待发送内容
@@ -1436,25 +1453,62 @@ class GitHubDynamicsPlugin(Star):
                 trust_env=True,
             )
         api_url = asset.get("url") or ""
-        browser_url = asset.get("browser_url") or api_url
-        location = ""
+        browser_url = asset.get("browser_url") or ""
+        errors: List[str] = []
         if api_url:
-            async with self._http_session.get(api_url, allow_redirects=False) as resp:
+            # GitHub API 只有在 Accept=application/octet-stream 时才返回 302 文件地址；
+            # 默认的 application/vnd.github+json 会返回 200 + 资产元数据 JSON，
+            # 若把 200 直接落盘就会得到 1~2 KB 的假文件。
+            try:
+                async with self._http_session.get(
+                    api_url,
+                    allow_redirects=False,
+                    headers={"Accept": "application/octet-stream"},
+                ) as resp:
+                    location = ""
+                    if resp.status in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("Location") or ""
+                    elif resp.status == 200:
+                        content_type = (resp.headers.get("Content-Type") or "").lower()
+                        if "json" not in content_type and "text/html" not in content_type:
+                            return await self._stream_response_to_file(resp, dest, max_bytes)
+                        errors.append("API 返回 %s 而不是文件" % (content_type or "未知类型"))
+                    else:
+                        errors.append("API HTTP %s" % resp.status)
+                    if location:
+                        return await self._download_streaming(location, dest, max_bytes)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                errors.append("API 下载失败: %s" % e)
+        if browser_url:
+            try:
+                return await self._download_streaming(browser_url, dest, max_bytes)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                errors.append("浏览器下载地址失败: %s" % e)
+        raise RuntimeError("；".join(errors) or "没有可用的下载地址")
+
+    async def _download_streaming(self, url: str, dest: str, max_bytes: int) -> int:
+        current = url
+        for _ in range(5):
+            async with self._download_session.get(
+                current,
+                headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
+            ) as resp:
                 if resp.status in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("Location") or ""
-                elif resp.status == 200:
-                    return await self._stream_response_to_file(resp, dest, max_bytes)
-        if not location:
-            if not browser_url:
-                raise RuntimeError("没有可用的下载地址")
-            location = browser_url
-        async with self._download_session.get(
-            location,
-            headers={"Cache-Control": "no-cache", "Pragma": "no-cache"},
-        ) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"HTTP {resp.status}")
-            return await self._stream_response_to_file(resp, dest, max_bytes)
+                    current = resp.headers.get("Location") or ""
+                    if not current:
+                        raise RuntimeError("重定向缺少 Location")
+                    continue
+                if resp.status != 200:
+                    raise RuntimeError("HTTP %s" % resp.status)
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if "json" in content_type or "text/html" in content_type:
+                    raise RuntimeError("返回的不是文件（%s）" % (content_type or "未知类型"))
+                return await self._stream_response_to_file(resp, dest, max_bytes)
+        raise RuntimeError("重定向次数过多")
 
     @staticmethod
     async def _stream_response_to_file(resp, dest: str, max_bytes: int) -> int:
@@ -1474,6 +1528,20 @@ class GitHubDynamicsPlugin(Star):
                     raise ValueError(f"文件超过大小上限 {max_bytes} 字节")
                 fh.write(chunk)
         return received
+
+    @staticmethod
+    def _validate_downloaded_file(path: str, display_name: str, expected_size: int):
+        actual = os.path.getsize(path)
+        if expected_size > 0 and abs(actual - expected_size) > max(1, int(expected_size * 0.01)):
+            raise ValueError(
+                "文件大小异常：Release 记录 %s 字节，实际下载 %s 字节"
+                % (expected_size, actual)
+            )
+        if display_name.lower().endswith(".zip"):
+            with open(path, "rb") as fh:
+                magic = fh.read(2)
+            if magic != b"PK":
+                raise ValueError("下载内容不是有效 ZIP（可能拿到的是 GitHub API 元数据）")
 
     async def _notify_download_failure(self, session: str, item: Dict, asset: Dict):
         if self._is_dnd_active():
@@ -1583,8 +1651,8 @@ class GitHubDynamicsPlugin(Star):
         return all(self._asset_done(a) for a in item.get("assets", []) or [])
 
     def _item_finished(self, item: Dict) -> bool:
-        # 单条更新不单独发描述时为 True（desc_skipped），描述由正常 Releases 文本推送承担。
-        if not (item.get("desc_sent") or item.get("desc_skipped")):
+        # 下载订阅不再走普通 Releases 文本推送，每条更新都必须先发仓库描述。
+        if not item.get("desc_sent"):
             return False
         # 最早模式下载的 Release 末尾还有“未推送数量”提示，未发送前不算完成。
         if item.get("deferred_count") and not item.get("note_sent"):
@@ -1607,6 +1675,8 @@ class GitHubDynamicsPlugin(Star):
         try:
             chain = MessageChain(chain=[File(name=display_name, file=file_path)])
             await self.context.send_message(session, chain)
+            size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+            logger.info(f"[GitHubDynamics] 文件已发送: {display_name}（{size} 字节）")
             return True
         except Exception as e:
             logger.error(f"[GitHubDynamics] 发送文件 {display_name} 失败: {e}")
@@ -1649,12 +1719,11 @@ class GitHubDynamicsPlugin(Star):
                 await self._save_download_state()
             return
         ready.sort(key=self._sort_key)
-        # 待发送的仓库更新达到 2 个时走合并发送：按发布时间顺序逐个“描述 + 文件”；
-        # 单个更新只发文件，描述已由正常的 Releases 文本推送承担。
-        merged = len(ready) >= 2
+        # 按发布时间先后逐个发送“仓库描述 + 文件”；≥2 个更新时按同一顺序合并成一轮，
+        # 描述由下载队列自己发送，不再依赖普通 Releases 文本推送。
         ops = []
         for item in ready:
-            if merged and not item.get("desc_sent"):
+            if not item.get("desc_sent"):
                 ops.append(("text", item, None))
             for asset in item.get("assets", []) or []:
                 if asset.get("status") == "ready" and not asset.get("sent"):
@@ -1662,10 +1731,6 @@ class GitHubDynamicsPlugin(Star):
             # 最早模式下把「还有多少条没推送」放在该仓库内容的末尾
             if item.get("deferred_count") and not item.get("note_sent"):
                 ops.append(("note", item, None))
-        if not merged:
-            for item in ready:
-                if not item.get("desc_sent"):
-                    item["desc_skipped"] = True
         if not ops:
             await self._save_download_state()
             for item in ready:
@@ -1678,6 +1743,10 @@ class GitHubDynamicsPlugin(Star):
         use_batches = total > threshold
         if not use_batches:
             batch_size = total
+        logger.info(
+            f"[GitHubDynamics] 推送下载更新到 {session}：{len(ready)} 个仓库更新，" f"共 {len(ops)} 条消息（阈值 {threshold}，每批 {batch_size} 条，间隔 {interval} 秒，"
+            f"{'分批发送' if use_batches else '一次发送'}）"
+        )
         sent_in_batch = 0
         for kind, item, asset in ops:
             if self._is_dnd_active():
@@ -1822,10 +1891,14 @@ class GitHubDynamicsPlugin(Star):
                                 if not last_cursor:
                                     continue
                             new_entries, new_cursor = await self._fetch_new_repo_entries(sub["repo"], ev_type, last_cursor)
-                            if new_entries:
-                                all_new_entries.extend(new_entries)
                             if new_cursor and new_cursor != last_cursor:
                                 await self._set_cursor(session, sub, new_cursor, ev_type)
+                            if ev_type == "releases" and sub.get("download"):
+                                # 下载订阅的 Release 由下载队列单独发送「描述 + 文件」，
+                                # 这里只推进游标，避免同一条 Release 再以普通文本推送一次。
+                                continue
+                            if new_entries:
+                                all_new_entries.extend(new_entries)
                         if all_new_entries:
                             all_new_entries.sort(key=lambda x: x.get("published_raw", x.get("published", "")), reverse=True)
                             unique = {e["id"]: e for e in all_new_entries}.values()
@@ -1911,6 +1984,9 @@ class GitHubDynamicsPlugin(Star):
                         entries.append(entry)
         elif sub["type"] == "repo":
             for ev_type in sub["events"]:
+                if ev_type == "releases" and sub.get("download"):
+                    # 下载订阅的 Release 统一由下载队列发送「描述 + 文件」
+                    continue
                 url = self._build_repo_api_url(sub["repo"], ev_type, per_page=self.max_entries or 10)
                 items = await self._rest_api_get(url)
                 if items:
@@ -2154,6 +2230,104 @@ class GitHubDynamicsPlugin(Star):
             await self._clear_download_cursor(session, repo)
             yield event.plain_result(f"✅ 已关闭仓库 {repo} 的 Releases 下载推送，并清理未发送的下载文件。")
 
+    async def _cmd_redownload(self, event: AstrMessageEvent, index: Optional[str]):
+        """重新下载并发送指定仓库最新的一条 Release（即使此前已经发送过）。"""
+        if not is_user_allowed(self, event):
+            yield event.plain_result("❌ 你没有权限使用此指令")
+            return
+        session = get_session_id(event)
+        items = self.subscriptions.get(session, [])
+        if not items:
+            yield event.plain_result("当前会话没有任何订阅，请先使用 gh subscribe 添加订阅。")
+            return
+        if not index:
+            yield event.plain_result("用法：gh redownload <序号>，序号可通过 gh list 查看。")
+            return
+        try:
+            idx = int(index) - 1
+        except ValueError:
+            yield event.plain_result("❌ 序号必须为数字")
+            return
+        if idx < 0 or idx >= len(items):
+            yield event.plain_result(f"❌ 序号超出范围，当前共有 {len(items)} 个订阅")
+            return
+        sub = items[idx]
+        if sub.get("type") != "repo":
+            yield event.plain_result("❌ 只有仓库订阅支持 Releases 下载推送")
+            return
+        if not sub.get("download"):
+            yield event.plain_result(
+                f"❌ 该仓库尚未开启下载推送，请先执行 gh download {idx + 1}"
+            )
+            return
+        if not self._download_enabled_global():
+            yield event.plain_result(
+                "❌ 全局下载推送开关未启用，请先在插件设置中开启 download_push_enabled"
+            )
+            return
+        repo = sub["repo"]
+        entries = await self._rest_api_get(
+            self._build_repo_api_url(repo, "releases", per_page=1)
+        )
+        if not entries:
+            yield event.plain_result(f"❌ 没有获取到仓库 {repo} 的 Release，请稍后再试。")
+            return
+        release = self._select_download_release(list(entries))
+        if not release:
+            yield event.plain_result("❌ 没有找到可下载的 Release。")
+            return
+        try:
+            release_id = int(release.get("id") or 0)
+        except (TypeError, ValueError):
+            release_id = 0
+        if release_id <= 0:
+            yield event.plain_result("❌ Release 数据不完整，无法下载。")
+            return
+        tag = str(release.get("tag_name") or release.get("name") or release_id)
+        item_id = f"{repo}@{release_id}"
+        logger.info(f"[GitHubDynamics] 手动重新下载: {repo} {tag}（{session}）")
+        async with self._download_lock:
+            # 清掉同一条 Release 的旧记录与旧文件，确保能够重新入队
+            state_items = self._download_state.get(session) or {}
+            old = state_items.pop(item_id, None)
+            if old:
+                for asset in old.get("assets", []) or []:
+                    path = asset.get("path") or ""
+                    if path and os.path.exists(path):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                if not state_items:
+                    self._download_state.pop(session, None)
+                await self._save_download_state()
+            await self._enqueue_release(session, repo, release)
+        item = (self._download_state.get(session) or {}).get(item_id)
+        if item is not None:
+            # 手动补发只发送附件，不再重复发送仓库描述
+            item["desc_sent"] = True
+            await self._save_download_state()
+        if self._is_dnd_active():
+            yield event.plain_result(
+                f"🌙 当前处于免打扰时段，已重新登记 {repo} {tag}，"
+                "附件完成后会在免打扰结束时统一发送。"
+            )
+            return
+        await self._flush_downloads()
+        item = (self._download_state.get(session) or {}).get(item_id)
+        if item is None:
+            yield event.plain_result(f"✅ 已重新下载并发送 {repo} {tag}。")
+        elif any(
+            asset.get("status") == "failed" for asset in (item.get("assets") or [])
+        ):
+            yield event.plain_result(
+                f"⚠️ {repo} {tag} 下载失败，将在 10 分钟后自动重试。"
+            )
+        else:
+            yield event.plain_result(
+                f"⚠️ {repo} {tag} 已下载，但发送未完成，将在下一轮自动重试。"
+            )
+
     async def _cmd_list(self, event: AstrMessageEvent):
         if not is_user_allowed(self, event):
             yield event.plain_result("❌ 你没有权限使用此指令")
@@ -2302,12 +2476,13 @@ class GitHubDynamicsPlugin(Star):
 
     async def _cmd_help(self, event: AstrMessageEvent):
         help_text = (
-            "📦 GitHub Dynamics 插件 v0.1.5\n"
+            "📦 GitHub Dynamics 插件 v0.1.6\n"
             "命令格式：gh 子命令 [参数]\n\n"
             "可用子命令：\n"
             "👉subscribe 目标    - 订阅目标\n"
             "👉unsubscribe 序号    - 取消订阅\n"
             "👉download 序号    - 开启/关闭该仓库订阅的 Releases 下载推送\n"
+            "👉redownload 序号    - 重新下载并发送该仓库最近一条 Release（即使已发送过）\n"
             "👉list    - 列出当前会话的订阅\n"
             "👉pushnow    - 在当前会话立即推送所有订阅的最新动态\n"
             "👉check 目标    - 查询目标的最新动态（不订阅）\n"
@@ -2322,7 +2497,7 @@ class GitHubDynamicsPlugin(Star):
             "- gh subscribe facebook/react:releases\n"
             "- gh subscribe AstrBotDevs/1\n"
             "免打扰：可在插件设置中配置固定时段（如 23:00-08:00），期间暂停推送，结束后统一获取更新；下载在免打扰期间照常进行，结束后按发布时间顺序发送。\n"
-            "下载推送：全局开关只控制附件，不会自动下载，仍需用 gh download 按仓库开启；全局关+仓库开、全局开+仓库关都只推文本、不下载；仅全局开+仓库开时在正常文本推送之外下载附件；同一仓库被多个会话订阅时各自下载发送；待发更新达到 2 个时按发布时间顺序合并为「描述 + 文件」发送，单个更新只发文件；关闭全局总开关会立即删除待发送附件且不补发；超过后台条数阈值会分批；下载遵循「每次最多推送条目数」，超出时每轮只下载 1 个 Release（后台「下载超限时的选取方式」可选最新 N 个或最早 N 个中最新者，更新的留到下一轮，最早模式下推送末尾会提示剩余未推送条数）。\n"
+            "下载推送：全局开关只控制附件，仍需用 gh download 按仓库开启；已开启下载的仓库不再发普通 Releases 文本，改由下载队列按发布时间顺序发送「仓库描述 + 文件」（单条也先描述后文件）；附件使用原始文件名；同一仓库被多个会话订阅时各自下载发送；同一会话多个更新会合并，超过后台条数阈值按合并数量与间隔分批；关闭全局总开关会立即删除待发送附件且不补发；下载失败每 10 分钟重试，免打扰期间静默；下载遵循「每次最多推送条目数」，超出时每轮只下载 1 个 Release（后台「下载超限时的选取方式」可选最新 N 个或最早 N 个中最新者，更新的留到下一轮，最早模式下推送末尾会提示剩余未推送条数）。如需补发该仓库最近一条 Release，可执行 gh redownload 序号。\n"
             "数据来源：GitHub API"
         )
         yield event.plain_result(help_text)
@@ -2362,6 +2537,10 @@ class GitHubDynamicsPlugin(Star):
         elif subcmd in ["download", "dl"]:
             index = args[0] if args else None
             async for result in self._cmd_download(event, index):
+                yield result
+        elif subcmd in ["redownload", "redl"]:
+            index = args[0] if args else None
+            async for result in self._cmd_redownload(event, index):
                 yield result
         elif subcmd in ["list", "ls"]:
             async for result in self._cmd_list(event):
