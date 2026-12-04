@@ -69,7 +69,7 @@ def get_group_id_from_session(session: str) -> str:
     "astrbot_plugin_github_dynamics",
     "CecilyGao",
     "通过 GitHub API 监听用户动态、仓库(Issues/Commits/Releases)及组织项目动态，支持私有仓库，多会话独立订阅与定时推送",
-    "0.1.8",
+    "0.1.9",
     "https://github.com/CecilyGao/astrbot_plugin_github_dynamics",
 )
 class GitHubDynamicsPlugin(Star):
@@ -1625,9 +1625,6 @@ class GitHubDynamicsPlugin(Star):
                 raise ValueError("下载内容不是有效 ZIP（可能拿到的是 GitHub API 元数据）")
 
     async def _notify_download_failure(self, session: str, item: Dict, asset: Dict):
-        if self._is_dnd_active():
-            logger.info("[GitHubDynamics] 免打扰期间下载失败，静默等待重试")
-            return
         if item.get("failure_notified"):
             return
         nl = chr(10)
@@ -1794,23 +1791,23 @@ class GitHubDynamicsPlugin(Star):
             ts = 0.0
         return (ts, int(item.get("release_id") or 0))
 
-    async def _flush_downloads(self):
+    async def _flush_downloads(self, force: bool = False):
         if not self._download_enabled_global():
             return
-        if self._is_dnd_active():
+        if not force and self._is_dnd_active():
             return
         async with self._download_lock:
             for session in list(self._download_state.keys()):
-                if self._is_dnd_active():
+                if not force and self._is_dnd_active():
                     return
                 try:
-                    await self._flush_session_downloads(session)
+                    await self._flush_session_downloads(session, force=force)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     logger.error(f"[GitHubDynamics] 推送下载更新到 {session} 失败: {e}")
 
-    async def _flush_session_downloads(self, session: str):
+    async def _flush_session_downloads(self, session: str, force: bool = False):
         items = self._download_state.get(session) or {}
         ready = [
             it for it in items.values() if self._item_ready(it) and not self._item_finished(it)
@@ -1856,7 +1853,7 @@ class GitHubDynamicsPlugin(Star):
         )
         sent_in_batch = 0
         for kind, item, asset in ops:
-            if self._is_dnd_active():
+            if not force and self._is_dnd_active():
                 logger.info("[GitHubDynamics] 进入免打扰时段，暂停下载推送")
                 break
             if use_batches and sent_in_batch >= batch_size:
@@ -2318,7 +2315,39 @@ class GitHubDynamicsPlugin(Star):
         except ValueError:
             yield event.plain_result("❌ 序号必须为数字")
 
-    async def _cmd_download(self, event: AstrMessageEvent, index: Optional[str]):
+    async def _cmd_download(self, event: AstrMessageEvent, target: Optional[str]):
+        """gh download：数字序号=补发该订阅最新 Release；仓库目标=立即下载并推送该仓库最新 Release。"""
+        if not is_user_allowed(self, event):
+            yield event.plain_result("❌ 你没有权限使用此指令")
+            return
+        if not target:
+            yield event.plain_result(
+                "用法：\n"
+                "- gh download owner/repo   立即下载并推送该仓库最新 Release（无需订阅，需全局开关）\n"
+                "- gh download <序号>   重新下载并发送该订阅仓库最新 Release"
+            )
+            return
+        if target.isdigit():
+            async for result in self._cmd_redownload(event, target):
+                yield result
+            return
+
+        repo_part = target.split(":", 1)[0].strip()
+        if not RE_REPO.match(repo_part):
+            yield event.plain_result(
+                "❌ 仓库格式不正确，应为 owner/repo（下载推送只支持仓库）"
+            )
+            return
+        if not self._download_enabled_global():
+            yield event.plain_result(
+                "❌ 全局下载推送开关未启用，请先在插件设置中开启 download_push_enabled"
+            )
+            return
+        yield event.plain_result(f"⬇️ 正在下载 {repo_part} 的 releases…")
+        async for result in self._manual_push_release(event, repo_part):
+            yield result
+
+    async def _cmd_setdownload(self, event: AstrMessageEvent, index: Optional[str]):
         if not is_user_allowed(self, event):
             yield event.plain_result("❌ 你没有权限使用此指令")
             return
@@ -2328,7 +2357,7 @@ class GitHubDynamicsPlugin(Star):
             yield event.plain_result("当前会话没有任何订阅，请先使用 gh subscribe 添加订阅。")
             return
         if not index:
-            yield event.plain_result("用法：gh download <序号>，序号可通过 gh list 查看。")
+            yield event.plain_result("用法：gh setdownload <序号>，序号可通过 gh list 查看。")
             return
         try:
             idx = int(index) - 1
@@ -2363,37 +2392,14 @@ class GitHubDynamicsPlugin(Star):
             await self._clear_download_cursor(session, repo)
             yield event.plain_result(f"✅ 已关闭仓库 {repo} 的 Releases 下载推送，并清理未发送的下载文件。")
 
-    async def _cmd_redownload(self, event: AstrMessageEvent, index: Optional[str]):
-        """重新下载并发送指定仓库最新的一条 Release（即使此前已经发送过）。"""
-        if not is_user_allowed(self, event):
-            yield event.plain_result("❌ 你没有权限使用此指令")
-            return
+    async def _manual_push_release(self, event: AstrMessageEvent, repo: str):
+        """手动下载并推送指定仓库最新 Release：不要求已订阅，但要求全局开关开启。"""
         session = get_session_id(event)
-        items = self.subscriptions.get(session, [])
-        if not items:
-            yield event.plain_result("当前会话没有任何订阅，请先使用 gh subscribe 添加订阅。")
-            return
-        if not index:
-            yield event.plain_result("用法：gh redownload <序号>，序号可通过 gh list 查看。")
-            return
-        try:
-            idx = int(index) - 1
-        except ValueError:
-            yield event.plain_result("❌ 序号必须为数字")
-            return
-        if idx < 0 or idx >= len(items):
-            yield event.plain_result(f"❌ 序号超出范围，当前共有 {len(items)} 个订阅")
-            return
-        sub = items[idx]
-        if sub.get("type") != "repo":
-            yield event.plain_result("❌ 只有仓库订阅支持 Releases 下载推送")
-            return
         if not self._download_enabled_global():
             yield event.plain_result(
                 "❌ 全局下载推送开关未启用，请先在插件设置中开启 download_push_enabled"
             )
             return
-        repo = sub["repo"]
         entries = await self._rest_api_get(
             self._build_repo_api_url(repo, "releases", per_page=1)
         )
@@ -2413,7 +2419,7 @@ class GitHubDynamicsPlugin(Star):
             return
         tag = str(release.get("tag_name") or release.get("name") or release_id)
         item_id = f"{repo}@{release_id}"
-        logger.info(f"[GitHubDynamics] 手动重新下载: {repo} {tag}（{session}）")
+        logger.info(f"[GitHubDynamics] 手动下载推送: {repo} {tag}（{session}）")
         async with self._download_lock:
             # 清掉同一条 Release 的旧记录与旧文件，确保能够重新入队
             state_items = self._download_state.get(session) or {}
@@ -2440,16 +2446,11 @@ class GitHubDynamicsPlugin(Star):
             # 手动补发只发送附件，不再重复发送仓库描述
             item["desc_sent"] = True
             await self._save_download_state()
-        if self._is_dnd_active():
-            yield event.plain_result(
-                f"🌙 当前处于免打扰时段，已重新登记 {repo} {tag}，"
-                "附件完成后会在免打扰结束时统一发送。"
-            )
-            return
         # 记录附件状态：全部超限时 flush 只会发送“过大 + 下载地址”提示，
         # 此时不应该再回复“已重新下载并发送”。
         assets_snapshot = [dict(a) for a in (item.get("assets") or [])] if item else []
-        await self._flush_downloads()
+        # 手动指令不受免打扰限制：下载完成后立即发送
+        await self._flush_downloads(force=True)
         item = (self._download_state.get(session) or {}).get(item_id)
         if assets_snapshot and all(
             a.get("status") == "skipped" for a in assets_snapshot
@@ -2467,7 +2468,7 @@ class GitHubDynamicsPlugin(Star):
                 )
             return
         if item is None:
-            yield event.plain_result(f"✅ 已重新下载并发送 {repo} {tag}。")
+            yield event.plain_result(f"✅ 已下载并发送 {repo} {tag}。")
         elif any(
             asset.get("status") == "failed" for asset in (item.get("assets") or [])
         ):
@@ -2478,6 +2479,41 @@ class GitHubDynamicsPlugin(Star):
             yield event.plain_result(
                 f"⚠️ {repo} {tag} 已下载，但发送未完成，将在下一轮自动重试。"
             )
+
+    async def _cmd_redownload(self, event: AstrMessageEvent, index: Optional[str]):
+        """重新下载并发送指定仓库最新的一条 Release（即使此前已经发送过）。"""
+        if not is_user_allowed(self, event):
+            yield event.plain_result("❌ 你没有权限使用此指令")
+            return
+        session = get_session_id(event)
+        items = self.subscriptions.get(session, [])
+        if not items:
+            yield event.plain_result("当前会话没有任何订阅，请先使用 gh subscribe 添加订阅。")
+            return
+        if not index:
+            yield event.plain_result("用法：gh download <序号>，序号可通过 gh list 查看。")
+            return
+        try:
+            idx = int(index) - 1
+        except ValueError:
+            yield event.plain_result("❌ 序号必须为数字")
+            return
+        if idx < 0 or idx >= len(items):
+            yield event.plain_result(f"❌ 序号超出范围，当前共有 {len(items)} 个订阅")
+            return
+        sub = items[idx]
+        if sub.get("type") != "repo":
+            yield event.plain_result("❌ 只有仓库订阅支持 Releases 下载推送")
+            return
+        repo = sub["repo"]
+        if not self._download_enabled_global():
+            yield event.plain_result(
+                "❌ 全局下载推送开关未启用，请先在插件设置中开启 download_push_enabled"
+            )
+            return
+        yield event.plain_result(f"⬇️ 正在下载 {repo} 的 releases…")
+        async for result in self._manual_push_release(event, repo):
+            yield result
 
     async def _cmd_list(self, event: AstrMessageEvent):
         if not is_user_allowed(self, event):
@@ -2647,13 +2683,14 @@ class GitHubDynamicsPlugin(Star):
 
     async def _cmd_help(self, event: AstrMessageEvent):
         help_text = (
-            "📦 GitHub Dynamics 插件 v0.1.8\n"
+            "📦 GitHub Dynamics 插件 v0.1.9\n"
             "命令格式：gh 子命令 [参数]\n\n"
             "可用子命令：\n"
-            "👉subscribe 目标    - 订阅目标\n"
-            "👉unsubscribe 序号    - 取消订阅\n"
-            "👉download 序号    - 开启/关闭该仓库订阅的 Releases 下载推送\n"
-            "👉redownload 序号    - 重新下载并发送该仓库最近一条 Release（无需开启下载推送，即使已发送过）\n"
+            "👉subscribe 目标（简写 sub）    - 订阅目标\n"
+            "👉unsubscribe 序号（简写 unsub）    - 取消订阅\n"
+            "👉setdownload 序号    - 开启/关闭该仓库订阅的 Releases 下载推送\n"
+            "👉download 仓库    - 立即下载并推送该仓库最新 Release（无需订阅，需全局开关）\n"
+            "👉download 序号    - 重新下载并发送该订阅仓库最近一条 Release（需已订阅、总开关开）\n"
             "👉list    - 列出当前会话的订阅\n"
             "👉pushnow    - 在当前会话立即推送每个订阅的最新 1 条动态\n"
             "👉check 目标    - 查询目标的最新动态（不订阅）\n"
@@ -2703,13 +2740,13 @@ class GitHubDynamicsPlugin(Star):
             index = args[0] if args else None
             async for result in self._cmd_unsubscribe(event, index):
                 yield result
-        elif subcmd in ["download", "dl"]:
+        elif subcmd in ["setdownload", "setdl"]:
             index = args[0] if args else None
-            async for result in self._cmd_download(event, index):
+            async for result in self._cmd_setdownload(event, index):
                 yield result
-        elif subcmd in ["redownload", "redl"]:
-            index = args[0] if args else None
-            async for result in self._cmd_redownload(event, index):
+        elif subcmd in ["download", "dl"]:
+            target = args[0] if args else None
+            async for result in self._cmd_download(event, target):
                 yield result
         elif subcmd in ["list", "ls"]:
             async for result in self._cmd_list(event):
