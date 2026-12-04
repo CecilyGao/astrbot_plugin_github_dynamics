@@ -70,7 +70,7 @@
   "max_entries": {
     "description": "每次最多推送条目数",
     "type": "int",
-    "default": 5,
+    "default": 3,
     "hint": "单次推送每个订阅项最多显示多少条新动态，设为 0 则不限制"
   },
   "timezone": {
@@ -196,7 +196,7 @@
           "download_enabled": {
             "type": "bool",
             "description": "Releases 下载推送",
-            "hint": "开启后该仓库的新 Release 会下载附件，并按发布时间顺序发送「仓库描述 + 文件」；该仓库不再发普通 Releases 文本。也可用 gh download <序号> 单独开关",
+            "hint": "开启后该仓库的新 Release 会下载附件",
             "default": false
           }
         }

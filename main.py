@@ -33,7 +33,6 @@ MESSAGE_MAX_BYTES = 4000
 MESSAGE_PART_INTERVAL = 0.8
 
 DOWNLOAD_TICK_INTERVAL = 30
-DOWNLOAD_RETRY_INTERVAL = 600
 
 MAX_SCAN_ENTRIES = 50
 
@@ -83,7 +82,7 @@ class GitHubDynamicsPlugin(Star):
         self.poll_interval: int = max(config.get("poll_interval", 1800), 60)
         # gh pushnow 单条消息包含的仓库数量（默认 3，避免一条消息过长）
         self.pushnow_batch_size: int = max(int(config.get("pushnow_batch_size", 3) or 3), 1)
-        self.max_entries: int = max(config.get("max_entries", 5), 0)
+        self.max_entries: int = max(config.get("max_entries", 3), 0)
         self.cfg_timezone: str = config.get("timezone", "Asia/Shanghai")
         self.at_enable: bool = config.get("at_enable", False)
         self.whitelist: List[str] = config.get("whitelist", [])
@@ -110,6 +109,7 @@ class GitHubDynamicsPlugin(Star):
         self._download_task: Optional[asyncio.Task] = None
         self._download_session: Optional[aiohttp.ClientSession] = None
         self._download_lock = asyncio.Lock()
+        self._invalid_repos: set = set()
 
         self._load_subscriptions_from_config()
 
@@ -468,13 +468,14 @@ class GitHubDynamicsPlugin(Star):
             return time_str
 
     # ========================= GitHub API 请求 =========================
-    async def _rest_api_get(self, url: str) -> Optional[List[Dict]]:
+    async def _rest_api_get(self, url: str, quiet_404: bool = False) -> Optional[List[Dict]]:
         if not self._http_session or self._http_session.closed:
             self._http_session = self._create_http_session()
         try:
             async with self._http_session.get(url) as resp:
                 if resp.status == 404:
-                    logger.warning(f"[GitHubDynamics] API 404: {url}")
+                    if not quiet_404:
+                        logger.warning(f"[GitHubDynamics] API 404: {url}")
                     return None
                 if resp.status != 200:
                     logger.warning(f"[GitHubDynamics] API 请求失败: {url} -> HTTP {resp.status}")
@@ -484,6 +485,57 @@ class GitHubDynamicsPlugin(Star):
         except Exception as e:
             logger.error(f"[GitHubDynamics] API 请求异常: {url} -> {e}")
             return None
+
+    async def _repo_exists(self, repo: str) -> Optional[bool]:
+        """探测仓库是否可访问：True 存在、False 明确 404、None 网络等未知错误。"""
+        if not self._http_session or self._http_session.closed:
+            self._http_session = self._create_http_session()
+        try:
+            async with self._http_session.get(f"{REST_API_BASE}/repos/{repo}") as resp:
+                if resp.status == 404:
+                    return False
+                if resp.status == 200:
+                    return True
+                return None
+        except Exception:
+            return None
+
+    async def _handle_invalid_repo(self, repo: str):
+        """仓库 404：取消所有会话对它的订阅、清理下载状态，并各通知一次。"""
+        if repo in self._invalid_repos:
+            return
+        self._invalid_repos.add(repo)
+        affected: List[str] = []
+        for session, items in list(self.subscriptions.items()):
+            kept = [
+                sub
+                for sub in items
+                if not (sub.get("type") == "repo" and sub.get("repo") == repo)
+            ]
+            if len(kept) != len(items):
+                affected.append(session)
+                if kept:
+                    self.subscriptions[session] = kept
+                else:
+                    self.subscriptions.pop(session, None)
+        if not affected:
+            return
+        self._sync_subscriptions_to_config()
+        logger.warning(
+            f"[GitHubDynamics] 仓库 {repo} 返回 404，已自动取消 {len(affected)} 个会话的订阅"
+        )
+        for session in affected:
+            try:
+                await self._remove_pending_for(session, repo)
+                await self._clear_download_cursor(session, repo)
+            except Exception as e:
+                logger.error(f"[GitHubDynamics] 清理 {repo} 下载状态失败: {e}")
+            try:
+                await self._send_message_with_mentions(
+                    session, f"❌ {repo} 仓库已无效，自动取消订阅"
+                )
+            except Exception as e:
+                logger.error(f"[GitHubDynamics] 通知 {session} 仓库失效失败: {e}")
 
     async def _graphql_request(self, query: str, variables: Dict = None) -> Optional[Dict]:
         if not self._http_session or self._http_session.closed:
@@ -617,7 +669,11 @@ class GitHubDynamicsPlugin(Star):
 
     async def _fetch_new_repo_entries(self, repo: str, event_type: str, last_cursor: str) -> Tuple[List[Dict], str]:
         url = self._build_repo_api_url(repo, event_type, per_page=MAX_SCAN_ENTRIES)
-        items = await self._rest_api_get(url)
+        items = await self._rest_api_get(url, quiet_404=True)
+        if items is None:
+            if await self._repo_exists(repo) is False:
+                await self._handle_invalid_repo(repo)
+            return [], last_cursor
         if not items:
             return [], last_cursor
 
@@ -1254,6 +1310,15 @@ class GitHubDynamicsPlugin(Star):
                         asset["status"] = "failed"
                         asset["error"] = asset.get("error") or "插件重启导致下载中断"
                         asset["next_retry_at"] = 0
+                    # 清理上次进程遗留的临时文件（被占用时忽略，下载时会自动换新名字）
+                    path = asset.get("path") or ""
+                    if path:
+                        part = path + ".part"
+                        if os.path.exists(part):
+                            try:
+                                os.remove(part)
+                            except OSError:
+                                pass
         self._download_state = raw
 
     def _prune_download_state(self):
@@ -1454,6 +1519,39 @@ class GitHubDynamicsPlugin(Star):
         for asset in item.get("assets", []) or []:
             if asset.get("status") in ("pending", "failed"):
                 await self._download_asset(session, item, asset)
+        assets = item.get("assets", []) or []
+        if assets and all(a.get("status") == "failed" for a in assets):
+            # 全部附件都失败：立即推送“失败原因 + 下载地址”（不受免打扰限制），
+            # 不再补发仓库描述；混合场景由发送队列按 描述 → 文件 → 失败提示 的顺序处理。
+            await self._notify_item_download_failures(session, item)
+
+    @staticmethod
+    async def _replace_download_file(tmp_path: str, dest: str) -> str:
+        """把 .part 改为最终文件名。
+
+        Windows 上 .exe 等文件可能被杀软、系统索引或发送进程短暂占用，
+        os.replace 会报 WinError 32；这里重试几次，仍失败则改用唯一文件名。
+        """
+        last_error: Optional[Exception] = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, dest)
+                return dest
+            except OSError as e:
+                last_error = e
+                logger.warning(
+                    f"[GitHubDynamics] 重命名下载文件失败（第 {attempt + 1}/8 次）: {e}"
+                )
+                await asyncio.sleep(0.4 * (attempt + 1))
+        alt = f"{dest}.{int(time.time() * 1000)}"
+        try:
+            os.replace(tmp_path, alt)
+            logger.warning(
+                f"[GitHubDynamics] 目标文件仍被占用，已改用备用文件名: {os.path.basename(alt)}"
+            )
+            return alt
+        except OSError:
+            raise last_error or OSError("重命名下载文件失败")
 
     async def _download_asset(self, session: str, item: Dict, asset: Dict):
         if not self._download_enabled_global():
@@ -1461,13 +1559,16 @@ class GitHubDynamicsPlugin(Star):
         if asset.get("status") not in ("pending", "failed"):
             return
         asset["attempts"] = int(asset.get("attempts") or 0) + 1
+        asset["status"] = "downloading"
+        asset["error"] = ""
+        await self._save_download_state()
         local_dir = self._session_download_dir(session)
         try:
             os.makedirs(local_dir, exist_ok=True)
         except OSError as e:
             asset["status"] = "failed"
             asset["error"] = f"创建下载目录失败: {e}"
-            asset["next_retry_at"] = time.time() + DOWNLOAD_RETRY_INTERVAL
+            asset["next_retry_at"] = 0
             await self._save_download_state()
             return
         display = asset.get("display_name") or self._sanitize_filename(
@@ -1478,7 +1579,17 @@ class GitHubDynamicsPlugin(Star):
         )
         asset["display_name"] = display
         path = os.path.join(local_dir, local_name)
+        # 重启/上次中断可能留下 .part：能删就删；删不掉（旧进程或杀软仍占用）就改用唯一名字，
+        # 避免新一次下载撞上被锁定的旧临时文件。
         tmp_path = path + ".part"
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError as e:
+                logger.warning(
+                    f"[GitHubDynamics] 旧的临时文件仍被占用，改用新临时文件: {tmp_path}（{e}）"
+                )
+                tmp_path = f"{path}.{os.getpid()}_{int(time.time() * 1000)}.part"
         try:
             logger.info(
                 f"[GitHubDynamics] 开始下载 {item.get('repo')} {display}"
@@ -1486,7 +1597,7 @@ class GitHubDynamicsPlugin(Star):
             )
             size = await self._fetch_release_asset(asset, tmp_path, self._download_max_bytes())
             self._validate_downloaded_file(tmp_path, display, int(asset.get("size") or 0))
-            os.replace(tmp_path, path)
+            path = await self._replace_download_file(tmp_path, path)
             if not self._download_enabled_global():
                 # 下载过程中开关被关闭：立即删除文件，不保留待发送内容
                 try:
@@ -1508,11 +1619,24 @@ class GitHubDynamicsPlugin(Star):
             asset["next_retry_at"] = 0
             logger.info(f"[GitHubDynamics] 下载完成: {display}（{size} 字节）")
         except asyncio.CancelledError:
+            # 插件重载/退出时下载被取消：尽量清掉 .part，避免下次启动被残留文件卡住
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            asset["status"] = "failed"
+            asset["error"] = "下载被中断，稍后重试"
+            asset["next_retry_at"] = 0
+            try:
+                await self._save_download_state()
+            except Exception:
+                pass
             raise
         except Exception as e:
             asset["status"] = "failed"
             asset["error"] = str(e) or e.__class__.__name__
-            asset["next_retry_at"] = time.time() + DOWNLOAD_RETRY_INTERVAL
+            asset["next_retry_at"] = 0
             try:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
@@ -1520,9 +1644,8 @@ class GitHubDynamicsPlugin(Star):
                 pass
             logger.error(
                 f"[GitHubDynamics] 下载失败: {item.get('repo')} {asset.get('name')} -> "
-                f"{asset['error']}，{DOWNLOAD_RETRY_INTERVAL // 60} 分钟后重试"
+                f"{asset['error']}，改为推送下载地址"
             )
-            await self._notify_download_failure(session, item, asset)
         await self._save_download_state()
 
     async def _fetch_release_asset(self, asset: Dict, dest: str, max_bytes: int) -> int:
@@ -1624,22 +1747,42 @@ class GitHubDynamicsPlugin(Star):
             if magic != b"PK":
                 raise ValueError("下载内容不是有效 ZIP（可能拿到的是 GitHub API 元数据）")
 
-    async def _notify_download_failure(self, session: str, item: Dict, asset: Dict):
-        if item.get("failure_notified"):
-            return
+    def _download_failure_text(self, item: Dict, assets: List[Dict]) -> str:
         nl = chr(10)
-        text = nl.join(
-            [
-                "⚠️ Releases 下载失败",
-                f"仓库：{item.get('repo', '')}",
-                f"版本：{item.get('tag', '')}",
-                f"文件：{asset.get('name') or '未知'}",
-                f"原因：{asset.get('error') or '未知错误'}",
-                f"将在 {DOWNLOAD_RETRY_INTERVAL // 60} 分钟后自动重试。",
-            ]
-        )
+        lines = [
+            "⚠️ Releases 下载失败",
+            f"仓库：{item.get('repo', '')}",
+            f"版本：{item.get('tag', '')}",
+        ]
+        for asset in assets:
+            url = asset.get("browser_url") or asset.get("url") or ""
+            lines.append(f"文件：{asset.get('name') or '未知'}")
+            if url:
+                lines.append(f"下载地址：{url}")
+            error = asset.get("error") or ""
+            if error:
+                lines.append(f"原因：{error}")
+        lines.append("可复制下载地址手动下载。")
+        return nl.join(lines)
+
+    async def _notify_item_download_failures(self, session: str, item: Dict):
+        """下载失败后立即推送「失败原因 + 下载地址」，不再定时重试。"""
+        failed = [
+            asset
+            for asset in item.get("assets", []) or []
+            if asset.get("status") == "failed" and not asset.get("notice_sent")
+        ]
+        if not failed:
+            return
+        text = self._download_failure_text(item, failed)
         if await self._send_message_with_mentions(session, text):
+            for asset in failed:
+                asset["notice_sent"] = True
             item["failure_notified"] = True
+            assets = item.get("assets", []) or []
+            if assets and all(a.get("status") == "failed" for a in assets):
+                # 没有任何可发送的附件时，不再补发仓库描述
+                item["desc_sent"] = True
             await self._save_download_state()
 
     async def _download_sweep(self):
@@ -1660,9 +1803,16 @@ class GitHubDynamicsPlugin(Star):
                     logger.error(f"[GitHubDynamics] 扫描 {repo} 的 Releases 失败: {e}")
 
     async def _sweep_repo_downloads(self, repo: str, sessions: List[str]):
+        if repo in self._invalid_repos:
+            return
         releases = await self._rest_api_get(
-            f"{REST_API_BASE}/repos/{repo}/releases?per_page={MAX_SCAN_ENTRIES}"
+            f"{REST_API_BASE}/repos/{repo}/releases?per_page={MAX_SCAN_ENTRIES}",
+            quiet_404=True,
         )
+        if releases is None:
+            if await self._repo_exists(repo) is False:
+                await self._handle_invalid_repo(repo)
+            return
         if not releases:
             return
         latest_id = str(releases[0].get("id", ""))
@@ -1704,26 +1854,9 @@ class GitHubDynamicsPlugin(Star):
                 f"（{self._download_limit_order()}，本轮新发现 {len(new_releases)} 个）"
             )
 
-    async def _retry_failed_downloads(self):
-        if not self._download_enabled_global():
-            return
-        async with self._download_lock:
-            now = time.time()
-            for session, items in list(self._download_state.items()):
-                for item in list(items.values()):
-                    for asset in item.get("assets", []) or []:
-                        if asset.get("status") not in ("pending", "failed"):
-                            continue
-                        if (
-                            asset.get("status") == "failed"
-                            and float(asset.get("next_retry_at") or 0) > now
-                        ):
-                            continue
-                        await self._download_asset(session, item, asset)
-
     @staticmethod
     def _asset_done(asset: Dict) -> bool:
-        return asset.get("status") in ("ready", "sent", "skipped")
+        return asset.get("status") in ("ready", "sent", "skipped", "failed")
 
     def _item_ready(self, item: Dict) -> bool:
         return all(self._asset_done(a) for a in item.get("assets", []) or [])
@@ -1744,6 +1877,11 @@ class GitHubDynamicsPlugin(Star):
                 if (asset.get("browser_url") or asset.get("url")) and not asset.get(
                     "notice_sent"
                 ):
+                    return False
+                continue
+            if status == "failed":
+                # 下载失败不再重试：发过“失败 + 下载地址”提示后即视为完成
+                if not asset.get("notice_sent"):
                     return False
                 continue
             return False
@@ -1822,19 +1960,26 @@ class GitHubDynamicsPlugin(Star):
         # 描述由下载队列自己发送，不再依赖普通 Releases 文本推送。
         ops = []
         for item in ready:
+            item_ops = []
+            failures = []
             if not item.get("desc_sent"):
-                ops.append(("text", item, None))
+                item_ops.append(("text", item, None))
             for asset in item.get("assets", []) or []:
                 if asset.get("status") == "skipped":
                     if (asset.get("browser_url") or asset.get("url")) and not asset.get(
                         "notice_sent"
                     ):
-                        ops.append(("notice", item, asset))
+                        item_ops.append(("notice", item, asset))
                 elif asset.get("status") == "ready" and not asset.get("sent"):
-                    ops.append(("file", item, asset))
+                    item_ops.append(("file", item, asset))
+                elif asset.get("status") == "failed" and not asset.get("notice_sent"):
+                    failures.append(("failnotice", item, asset))
             # 最早模式下把「还有多少条没推送」放在该仓库内容的末尾
             if item.get("deferred_count") and not item.get("note_sent"):
-                ops.append(("note", item, None))
+                item_ops.append(("note", item, None))
+            # 失败提示放在该仓库的描述与文件之后
+            ops.extend(item_ops)
+            ops.extend(failures)
         if not ops:
             await self._save_download_state()
             for item in ready:
@@ -1869,6 +2014,12 @@ class GitHubDynamicsPlugin(Star):
             elif kind == "notice":
                 ok = await self._send_message_with_mentions(
                     session, self._oversized_notice(asset)
+                )
+                if ok:
+                    asset["notice_sent"] = True
+            elif kind == "failnotice":
+                ok = await self._send_message_with_mentions(
+                    session, self._download_failure_text(item, [asset])
                 )
                 if ok:
                     asset["notice_sent"] = True
@@ -1937,7 +2088,6 @@ class GitHubDynamicsPlugin(Star):
                     if now >= next_sweep:
                         await self._download_sweep()
                         next_sweep = now + self._download_poll_seconds()
-                    await self._retry_failed_downloads()
                     if not self._is_dnd_active():
                         await self._flush_downloads()
             except asyncio.CancelledError:
@@ -1992,6 +2142,8 @@ class GitHubDynamicsPlugin(Star):
                             await self._set_cursor(session, sub, new_cursor)
 
                     elif sub["type"] == "repo":
+                        if sub["repo"] in self._invalid_repos:
+                            continue
                         all_new_entries = []
                         for ev_type in sub["events"]:
                             last_cursor = await self._get_cursor(session, sub, ev_type)
@@ -2001,6 +2153,8 @@ class GitHubDynamicsPlugin(Star):
                                 if not last_cursor:
                                     continue
                             new_entries, new_cursor = await self._fetch_new_repo_entries(sub["repo"], ev_type, last_cursor)
+                            if sub["repo"] in self._invalid_repos:
+                                break
                             if new_cursor and new_cursor != last_cursor:
                                 await self._set_cursor(session, sub, new_cursor, ev_type)
                             if ev_type == "releases" and sub.get("download"):
@@ -2117,7 +2271,11 @@ class GitHubDynamicsPlugin(Star):
                     # gh pushnow 手动查询则包含最新 Release 文本（不触发下载）
                     continue
                 url = self._build_repo_api_url(sub["repo"], ev_type, per_page=self.max_entries or 10)
-                items = await self._rest_api_get(url)
+                items = await self._rest_api_get(url, quiet_404=True)
+                if items is None:
+                    if await self._repo_exists(sub["repo"]) is False:
+                        await self._handle_invalid_repo(sub["repo"])
+                    continue
                 if items:
                     for item in items[: self.max_entries or 10]:
                         entry = await self._build_repo_entry_dict(item, ev_type)
@@ -2276,6 +2434,8 @@ class GitHubDynamicsPlugin(Star):
         if session not in self.subscriptions:
             self.subscriptions[session] = []
         self.subscriptions[session].append(sub)
+        if sub.get("type") == "repo":
+            self._invalid_repos.discard(sub["repo"])
         self._sync_subscriptions_to_config()
         await self._init_subscription_cursor(session, sub)
         yield event.plain_result(f"✅ 已成功订阅：{display}")
@@ -2401,10 +2561,17 @@ class GitHubDynamicsPlugin(Star):
             )
             return
         entries = await self._rest_api_get(
-            self._build_repo_api_url(repo, "releases", per_page=1)
+            self._build_repo_api_url(repo, "releases", per_page=1), quiet_404=True
         )
+        if entries is None:
+            if await self._repo_exists(repo) is False:
+                await self._handle_invalid_repo(repo)
+                yield event.plain_result(f"❌ {repo} 仓库已无效（404）")
+            else:
+                yield event.plain_result("❌ 获取 Release 失败，请检查仓库地址、token 权限或网络后重试。")
+            return
         if not entries:
-            yield event.plain_result(f"❌ 没有获取到仓库 {repo} 的 Release，请稍后再试。")
+            yield event.plain_result(f"❌ 仓库 {repo} 暂无 Release。")
             return
         release = self._select_download_release(list(entries))
         if not release:
@@ -2467,17 +2634,15 @@ class GitHubDynamicsPlugin(Star):
                     f"⚠️ {repo} {tag} 的附件都超过了大小上限，已跳过下载。"
                 )
             return
-        if item is None:
-            yield event.plain_result(f"✅ 已下载并发送 {repo} {tag}。")
-        elif any(
-            asset.get("status") == "failed" for asset in (item.get("assets") or [])
-        ):
+        if any(a.get("status") == "failed" for a in assets_snapshot):
             yield event.plain_result(
-                f"⚠️ {repo} {tag} 下载失败，将在 10 分钟后自动重试。"
+                f"⚠️ {repo} {tag} 下载失败，已推送下载地址，可手动下载。"
             )
+        elif item is None:
+            yield event.plain_result(f"✅ 已下载并发送 {repo} {tag}。")
         else:
             yield event.plain_result(
-                f"⚠️ {repo} {tag} 已下载，但发送未完成，将在下一轮自动重试。"
+                f"⚠️ {repo} {tag} 已下载，但发送未完成，将在下一轮继续发送。"
             )
 
     async def _cmd_redownload(self, event: AstrMessageEvent, index: Optional[str]):
@@ -2645,12 +2810,19 @@ class GitHubDynamicsPlugin(Star):
             for ev_type in enabled_events:
                 yield event.plain_result(f"🔄 正在查询仓库 {repo_part} 的 {ev_type} ...")
                 url = self._build_repo_api_url(repo_part, ev_type, per_page=self.max_entries or 10)
-                items = await self._rest_api_get(url)
+                items = await self._rest_api_get(url, quiet_404=True)
+                if items is None:
+                    if await self._repo_exists(repo_part) is False:
+                        await self._handle_invalid_repo(repo_part)
+                    continue
                 if items:
                     for item in items[: self.max_entries or 10]:
                         entry = await self._build_repo_entry_dict(item, ev_type)
                         if entry:
                             all_entries.append(entry)
+            if repo_part in self._invalid_repos:
+                yield event.plain_result(f"❌ {repo_part} 仓库已无效（404）")
+                return
             if all_entries:
                 unique = {e["id"]: e for e in all_entries}.values()
                 limited = list(unique)[: self.max_entries or 10]
