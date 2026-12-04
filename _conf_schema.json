@@ -11,6 +11,12 @@
     "default": 1800,
     "hint": "每隔多少秒检查一次动态，默认 1800 秒（30 分钟），建议不低于 600 秒"
   },
+  "pushnow_batch_size": {
+    "description": "gh pushnow 单条消息的仓库数",
+    "type": "int",
+    "default": 3,
+    "hint": "默认 3；按仓库分条发送，避免一条消息过长被平台拦截"
+  },
   "download_push_enabled": {
     "description": "启用 Releases 附件下载推送（全局总开关）",
     "type": "bool",
@@ -41,7 +47,7 @@
     "description": "单个附件大小上限（MB）",
     "type": "int",
     "default": 200,
-    "hint": "超过该大小的附件会被跳过并单独通知，避免占满服务器磁盘"
+    "hint": "超过该大小的附件不会下载，改为在会话中发送一条提示（文件名、实际大小、上限）并附上 GitHub 下载地址，避免占满服务器磁盘"
   },
   "download_msg_threshold": {
     "description": "合并发送条数阈值",

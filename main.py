@@ -69,7 +69,7 @@ def get_group_id_from_session(session: str) -> str:
     "astrbot_plugin_github_dynamics",
     "CecilyGao",
     "通过 GitHub API 监听用户动态、仓库(Issues/Commits/Releases)及组织项目动态，支持私有仓库，多会话独立订阅与定时推送",
-    "0.1.7",
+    "0.1.8",
     "https://github.com/CecilyGao/astrbot_plugin_github_dynamics",
 )
 class GitHubDynamicsPlugin(Star):
@@ -81,6 +81,8 @@ class GitHubDynamicsPlugin(Star):
             logger.warning("[GitHubDynamics] 未配置 github_token，插件将无法访问私有数据")
 
         self.poll_interval: int = max(config.get("poll_interval", 1800), 60)
+        # gh pushnow 单条消息包含的仓库数量（默认 3，避免一条消息过长）
+        self.pushnow_batch_size: int = max(int(config.get("pushnow_batch_size", 3) or 3), 1)
         self.max_entries: int = max(config.get("max_entries", 5), 0)
         self.cfg_timezone: str = config.get("timezone", "Asia/Shanghai")
         self.at_enable: bool = config.get("at_enable", False)
@@ -1043,15 +1045,53 @@ class GitHubDynamicsPlugin(Star):
 
     @staticmethod
     def _split_message_bytes(text: str, max_bytes: int = MESSAGE_MAX_BYTES) -> List[str]:
-        """按 UTF-8 字节数切分长消息，优先在行边界断开。
+        """按 UTF-8 字节数切分长消息。
 
-        QQ 单条私聊文本有长度上限，超长时网关会直接返回 result=4 拒绝发送；
-        按字节切分比按字符更稳（中文一个字符占 3 字节）。
+        优先在「————————————————」的订阅分节处断开，让每条消息尽量从一个完整分节开始；
+        单个分节仍然超长时，按行切分，并在续段前加上「（续）<分节标题>」，
+        避免续段只剩「📝 详情」这类没有上下文的片段。
         """
+        if len(text.encode("utf-8")) <= max_bytes:
+            return [text]
+
+        blocks = re.split(r"\n+————————————————\n+", text)
+        if len(blocks) > 1:
+            packed: List[str] = []
+            current = ""
+            for block in blocks:
+                candidate = block if not current else current + "\n\n————————————————\n\n" + block
+                if current and len(candidate.encode("utf-8")) > max_bytes:
+                    packed.append(current)
+                    current = block
+                else:
+                    current = candidate
+            if current:
+                packed.append(current)
+        else:
+            packed = [text]
+
+        parts: List[str] = []
+        for block in packed:
+            if len(block.encode("utf-8")) <= max_bytes:
+                parts.append(block)
+            else:
+                parts.extend(GitHubDynamicsPlugin._split_block_by_lines(block, max_bytes))
+        return parts
+
+    @staticmethod
+    def _split_block_by_lines(text: str, max_bytes: int) -> List[str]:
+        """把单个分节按行切成不超过 max_bytes 的段，续段带「（续）」与分节标题。"""
+        lines = text.splitlines(keepends=True)
+        header = ""
+        if lines:
+            first = lines[0].strip()
+            if first and first[0] in ("📦", "👤", "📢", "🐛", "🖥️"):
+                header = first
+        prefix = f"（续）{header}\n" if header else "（续）"
+
         parts: List[str] = []
         current = ""
-        for raw_line in text.splitlines(keepends=True):
-            line = raw_line
+        for line in lines:
             while len(line.encode("utf-8")) > max_bytes:
                 if current:
                     parts.append(current)
@@ -1066,8 +1106,12 @@ class GitHubDynamicsPlugin(Star):
                 line = buf
             if current and len((current + line).encode("utf-8")) > max_bytes:
                 parts.append(current)
-                current = ""
-            current += line
+                if len((prefix + line).encode("utf-8")) <= max_bytes:
+                    current = prefix + line
+                else:
+                    current = line
+            else:
+                current += line
         if current:
             parts.append(current)
         return parts
@@ -1221,7 +1265,7 @@ class GitHubDynamicsPlugin(Star):
                 if sub.get("type") == "repo" and sub.get("download")
             }
             for item_id, item in list(items.items()):
-                if item.get("repo") in enabled_repos:
+                if item.get("repo") in enabled_repos or item.get("manual"):
                     continue
                 for asset in item.get("assets", []) or []:
                     path = asset.get("path") or ""
@@ -1359,6 +1403,10 @@ class GitHubDynamicsPlugin(Star):
             if size > max_bytes:
                 status = "skipped"
                 error = f"文件大小 {size} 字节超过上限 {max_bytes} 字节"
+                logger.info(
+                    f"[GitHubDynamics] 附件 {name} 过大（{size} 字节），"
+                    "不下载，改为发送提示与下载地址"
+                )
             assets.append(
                 {
                     "name": name,
@@ -1690,9 +1738,19 @@ class GitHubDynamicsPlugin(Star):
         # 最早模式下载的 Release 末尾还有“未推送数量”提示，未发送前不算完成。
         if item.get("deferred_count") and not item.get("note_sent"):
             return False
-        return all(
-            a.get("status") in ("sent", "skipped") for a in item.get("assets", []) or []
-        )
+        for asset in item.get("assets", []) or []:
+            status = asset.get("status")
+            if status == "sent":
+                continue
+            if status == "skipped":
+                # 超限附件必须在会话里发过“过大 + 下载地址”提示后才算完成
+                if (asset.get("browser_url") or asset.get("url")) and not asset.get(
+                    "notice_sent"
+                ):
+                    return False
+                continue
+            return False
+        return True
 
     def _drop_finished_item(self, session: str, item: Dict):
         if not self._item_finished(item):
@@ -1703,6 +1761,17 @@ class GitHubDynamicsPlugin(Star):
         items.pop(item.get("id"), None)
         if not items:
             self._download_state.pop(session, None)
+
+    def _oversized_notice(self, asset: Dict) -> str:
+        max_mb = max(self._download_max_bytes() // (1024 * 1024), 1)
+        size_mb = int(asset.get("size") or 0) / (1024 * 1024)
+        name = asset.get("name") or "附件"
+        url = asset.get("browser_url") or asset.get("url") or ""
+        return (
+            f"⚠️ 附件过大未下载：{name}（{size_mb:.1f} MB）"
+            f"超过单附件上限 {max_mb} MB。\n"
+            f"🔗 下载地址：{url}"
+        )
 
     async def _send_file_message(self, session: str, file_path: str, display_name: str) -> bool:
         try:
@@ -1759,7 +1828,12 @@ class GitHubDynamicsPlugin(Star):
             if not item.get("desc_sent"):
                 ops.append(("text", item, None))
             for asset in item.get("assets", []) or []:
-                if asset.get("status") == "ready" and not asset.get("sent"):
+                if asset.get("status") == "skipped":
+                    if (asset.get("browser_url") or asset.get("url")) and not asset.get(
+                        "notice_sent"
+                    ):
+                        ops.append(("notice", item, asset))
+                elif asset.get("status") == "ready" and not asset.get("sent"):
                     ops.append(("file", item, asset))
             # 最早模式下把「还有多少条没推送」放在该仓库内容的末尾
             if item.get("deferred_count") and not item.get("note_sent"):
@@ -1795,6 +1869,12 @@ class GitHubDynamicsPlugin(Star):
                 )
                 if ok:
                     item["desc_sent"] = True
+            elif kind == "notice":
+                ok = await self._send_message_with_mentions(
+                    session, self._oversized_notice(asset)
+                )
+                if ok:
+                    asset["notice_sent"] = True
             elif kind == "note":
                 remaining = int(item.get("deferred_count") or 0)
                 ok = await self._send_message_with_mentions(
@@ -2024,7 +2104,7 @@ class GitHubDynamicsPlugin(Star):
         return chain
 
     # ========================= 强制获取最新动态（用于 pushnow） =========================
-    async def _fetch_latest_entries_force(self, sub: Dict) -> List[Dict]:
+    async def _fetch_latest_entries_force(self, sub: Dict, include_download: bool = False) -> List[Dict]:
         entries = []
         if sub["type"] == "user":
             events = await self._fetch_user_events(sub["username"], per_page=self.max_entries or 10)
@@ -2035,8 +2115,9 @@ class GitHubDynamicsPlugin(Star):
                         entries.append(entry)
         elif sub["type"] == "repo":
             for ev_type in sub["events"]:
-                if ev_type == "releases" and sub.get("download"):
-                    # 下载订阅的 Release 统一由下载队列发送「描述 + 文件」
+                if ev_type == "releases" and sub.get("download") and not include_download:
+                    # 自动推送时下载订阅的 Release 统一由下载队列发送「描述 + 文件」；
+                    # gh pushnow 手动查询则包含最新 Release 文本（不触发下载）
                     continue
                 url = self._build_repo_api_url(sub["repo"], ev_type, per_page=self.max_entries or 10)
                 items = await self._rest_api_get(url)
@@ -2060,7 +2141,8 @@ class GitHubDynamicsPlugin(Star):
             result.sort(key=lambda x: x.get("raw_updated_at", ""), reverse=True)
         else:
             result.sort(key=lambda x: x.get("published_raw", x.get("published", "")), reverse=True)
-        return result[: self.max_entries] if self.max_entries > 0 else result
+        # gh pushnow 只推送每个订阅的最新 1 条，避免一次性汇总大量历史动态
+        return result[:1]
 
     def _ensure_blank_between_sections(self, text: str) -> str:
         SECTION_EMOJIS = {'👤', '📢', '🐛', '📦', '🖥️'}
@@ -2306,11 +2388,6 @@ class GitHubDynamicsPlugin(Star):
         if sub.get("type") != "repo":
             yield event.plain_result("❌ 只有仓库订阅支持 Releases 下载推送")
             return
-        if not sub.get("download"):
-            yield event.plain_result(
-                f"❌ 该仓库尚未开启下载推送，请先执行 gh download {idx + 1}"
-            )
-            return
         if not self._download_enabled_global():
             yield event.plain_result(
                 "❌ 全局下载推送开关未启用，请先在插件设置中开启 download_push_enabled"
@@ -2353,6 +2430,11 @@ class GitHubDynamicsPlugin(Star):
                     self._download_state.pop(session, None)
                 await self._save_download_state()
             await self._enqueue_release(session, repo, release)
+            manual_item = (self._download_state.get(session) or {}).get(item_id)
+            if manual_item is not None:
+                # 手动补发不依赖该仓库的下载开关，重启后也不要被 prune 清掉
+                manual_item["manual"] = True
+                await self._save_download_state()
         item = (self._download_state.get(session) or {}).get(item_id)
         if item is not None:
             # 手动补发只发送附件，不再重复发送仓库描述
@@ -2364,8 +2446,26 @@ class GitHubDynamicsPlugin(Star):
                 "附件完成后会在免打扰结束时统一发送。"
             )
             return
+        # 记录附件状态：全部超限时 flush 只会发送“过大 + 下载地址”提示，
+        # 此时不应该再回复“已重新下载并发送”。
+        assets_snapshot = [dict(a) for a in (item.get("assets") or [])] if item else []
         await self._flush_downloads()
         item = (self._download_state.get(session) or {}).get(item_id)
+        if assets_snapshot and all(
+            a.get("status") == "skipped" for a in assets_snapshot
+        ):
+            notices = [
+                self._oversized_notice(a)
+                for a in assets_snapshot
+                if a.get("browser_url") or a.get("url")
+            ]
+            if notices:
+                yield event.plain_result("\n\n".join(notices))
+            else:
+                yield event.plain_result(
+                    f"⚠️ {repo} {tag} 的附件都超过了大小上限，已跳过下载。"
+                )
+            return
         if item is None:
             yield event.plain_result(f"✅ 已重新下载并发送 {repo} {tag}。")
         elif any(
@@ -2420,7 +2520,7 @@ class GitHubDynamicsPlugin(Star):
 
         msg_list = []
         for sub in items:
-            entries = await self._fetch_latest_entries_force(sub)
+            entries = await self._fetch_latest_entries_force(sub, include_download=True)
             if entries:
                 if sub["type"] == "user":
                     msg = await self._format_user_entries(sub["username"], entries)
@@ -2432,16 +2532,31 @@ class GitHubDynamicsPlugin(Star):
                     msg_list.append(msg)
 
         if msg_list:
-            full_msg = "\n\n".join(msg_list)
-            full_msg = self._ensure_blank_between_sections(full_msg)
-            ok = await self._send_message_with_mentions(session, full_msg)
-            if not ok:
+            batches = self._batch_pushnow_messages(msg_list)
+            failed = False
+            for idx, full_msg in enumerate(batches):
+                ok = await self._send_message_with_mentions(session, full_msg)
+                if not ok:
+                    failed = True
+                    break
+                if idx < len(batches) - 1:
+                    await asyncio.sleep(MESSAGE_PART_INTERVAL)
+            if failed:
                 yield event.plain_result(
                     "❌ 推送失败：消息可能被平台风控或长度限制拦截，"
                     "请稍后重试；也可用 gh check 单独查询某个目标。"
                 )
         else:
             yield event.plain_result("✅ 所有订阅均无最新动态。")
+
+    def _batch_pushnow_messages(self, msg_list: List[str]) -> List[str]:
+        """按配置的仓库数量分条，每条消息内部仍会按字节上限继续切分。"""
+        size = max(int(getattr(self, "pushnow_batch_size", 3) or 3), 1)
+        batches = []
+        for start in range(0, len(msg_list), size):
+            text = "\n\n".join(msg_list[start:start + size])
+            batches.append(self._ensure_blank_between_sections(text))
+        return batches
 
     async def _cmd_check(self, event: AstrMessageEvent, target: str):
         if not is_user_allowed(self, event):
@@ -2532,15 +2647,15 @@ class GitHubDynamicsPlugin(Star):
 
     async def _cmd_help(self, event: AstrMessageEvent):
         help_text = (
-            "📦 GitHub Dynamics 插件 v0.1.7\n"
+            "📦 GitHub Dynamics 插件 v0.1.8\n"
             "命令格式：gh 子命令 [参数]\n\n"
             "可用子命令：\n"
             "👉subscribe 目标    - 订阅目标\n"
             "👉unsubscribe 序号    - 取消订阅\n"
             "👉download 序号    - 开启/关闭该仓库订阅的 Releases 下载推送\n"
-            "👉redownload 序号    - 重新下载并发送该仓库最近一条 Release（即使已发送过）\n"
+            "👉redownload 序号    - 重新下载并发送该仓库最近一条 Release（无需开启下载推送，即使已发送过）\n"
             "👉list    - 列出当前会话的订阅\n"
-            "👉pushnow    - 在当前会话立即推送所有订阅的最新动态\n"
+            "👉pushnow    - 在当前会话立即推送每个订阅的最新 1 条动态\n"
             "👉check 目标    - 查询目标的最新动态（不订阅）\n"
             "👉help    - 显示本帮助\n\n"
             "目标格式：\n"

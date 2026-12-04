@@ -32,6 +32,7 @@
 |--------|------|--------|------|
 | `github_token` | string | (空) | **必填**。GitHub Personal Access Token，需具有 `repo`、`read:org`、`user` 权限。 |
 | `poll_interval` | int | 1800 | 轮询间隔（秒），建议不低于 600。 |
+| `pushnow_batch_size` | int | 3 | `gh pushnow` 单条消息最多包含的仓库数，默认 3，超出自动分条发送。 |
 | `max_entries` | int | 5 | 每次推送每个订阅项最多显示的新动态条数，0 为不限制。 |
 | `timezone` | string | `Asia/Shanghai` | 显示动态时间所用的时区。 |
 | `at_enable` | bool | `false` | 是否在推送消息中 @ 对应的 QQ 号。 |
@@ -44,7 +45,7 @@
 | `download_push_enabled` | bool | `true` | 下载推送总开关。开启后仍需在会话内对具体仓库执行 `gh download`；已开启下载的仓库不再发普通 Releases 文本，而是按发布时间顺序发送「仓库描述 + 文件」。关闭总开关会立即删除已下载待发送的附件且不补发。 |
 | `download_poll_interval` | int | 60 | Releases 下载扫描间隔（秒），独立于普通轮询，最低 30 秒。越小附件发出越快，但 GitHub API 调用越频繁。 |
 | `download_limit_order` | string | `latest` | 新 Release 超过“每次最多推送条目数”时的下载选取方式：`latest` 从最新 N 个里取最新 1 个；`earliest` 从最早 N 个里取最新 1 个，更新的留到下一轮；选择 `earliest` 时，下载推送末尾会提示该仓库还有多少条未推送。 |
-| `download_max_file_mb` | int | 200 | 单个附件大小上限（MB），超限的附件会跳过并提示。 |
+| `download_max_file_mb` | int | 200 | 单个附件大小上限（MB）；超限的附件不下载，改为发送提示与 GitHub 下载地址。 |
 | `download_msg_threshold` | int | 10 | 合并发送的消息条数阈值。一次合并的消息总数超过该值时改为分批发送（1 条描述 + 1 个文件各算 1 条）。 |
 | `download_batch_size` | int | 10 | 分批发送时每批最多消息条数。 |
 | `download_batch_interval` | int | 3 | 分批发送时的批间隔（秒），用于规避风控。 |
@@ -66,10 +67,10 @@
 | `gh subscribe` | `gh subscribe 用户名`<br>`gh subscribe 仓库名:事件类型`<br>`gh subscribe 组织名/项目编号` | 在当前会话添加一个监听目标。<br>仓库事件类型可选：issues、commits、releases，默认为 commits。<br>组织项目编号可在项目 URL 中看到（如 org/5）。 |
 | `gh unsubscribe` | `gh unsubscribe 序号` | 取消当前会话中的某个订阅。序号通过 `gh list` 查看。 |
 | `gh list` | `gh list` | 列出当前会话的所有订阅及其序号。 |
-| `gh pushnow` | `gh pushnow` | 立即检查当前会话所有订阅的新动态并推送（不等待轮询）。 |
+| `gh pushnow` | `gh pushnow` | 立即检查当前会话所有订阅，并推送每个订阅的最新 1 条动态（不等待轮询），每条消息默认最多 3 个仓库（`pushnow_batch_size`）；下载订阅只发 Release 文本，不发附件。 |
 | `gh check` | `gh check 目标` | 临时查询指定目标的最新动态（不添加订阅），目标语法同 `gh subscribe`。 |
 | `gh download` | `gh download 序号` | 开启/关闭当前会话对指定仓库 Releases 的下载推送，序号通过 `gh list` 查看。仅对仓库订阅生效；首次开启以当前最新 Release 为基线，不补历史。 |
-| `gh redownload` | `gh redownload 序号` | 强制重新下载并发送指定仓库**最近一条** Release，即使此前已经发送过；用于补发旧版本或验证下载链路。需该仓库已开启下载推送且全局开关打开。 |
+| `gh redownload` | `gh redownload 序号` | 强制重新下载并发送指定仓库**最近一条** Release，即使此前已经发送过；用于补发旧版本或验证下载链路。**无需先开启该仓库的下载推送**，但全局开关需打开。 |
 
 提示：命令中的 <目标> 可以是用户登录名、仓库名（owner/repo，可加 :issues,commits,releases等）、组织项目（org/number），例如：
 
@@ -93,7 +94,7 @@ gh subscribe AstrBotDevs/1
 
 - 后台定时轮询（默认 1800 秒）所有会话的所有订阅，通过 GitHub API 获取新动态。
 
-- 发现新动态后，按订阅格式组装消息，推送到对应会话。用户也可手动使用 gh pushnow 强制立即推送当前会话。
+- 发现新动态后，按订阅格式组装消息，推送到对应会话。用户也可手动使用 gh pushnow 立即推送每个订阅的最新 1 条动态。
 
 - 使用 gh unsubscribe 可删除不再需要的订阅。
 
@@ -119,10 +120,10 @@ gh subscribe AstrBotDevs/1
 - **发送格式**：按仓库发布时间从早到晚排序；每个仓库先发送描述文本（仓库、版本、发布时间、说明、链接），再逐个发送附件，单条更新也遵循「先描述后文件」。同一会话累计到 2 个及以上仓库更新时合并成一轮发送。附件使用原始文件名（如 `foxhound-windows-x64.zip`），描述文本中已明确标注所属仓库。
 - **风控分批**：合并消息按条数计算（1 条描述 + 1 个文件各算 1 条）。总数超过 `download_msg_threshold` 时，按 `download_batch_size` 每批发送，并在批间等待 `download_batch_interval` 秒。
 - **免打扰**：免打扰期间下载照常执行，只是不发送消息；时段结束后按获取到的更新名单依次补发。下载失败也会在免打扰期间静默重试。
-- **重新下载**：`gh redownload <序号>` 可强制重新下载并发送该仓库最近一条 Release，即使此前已发送过；会先清掉该条旧记录与旧文件再重新入队，且只发送附件、不重复发送仓库描述。免打扰期间只登记、结束后发送。
+- **重新下载**：`gh redownload <序号>` 可强制重新下载并发送该仓库最近一条 Release，即使此前已发送过；无需该仓库已开启下载推送（全局开关仍需打开）；会先清掉该条旧记录与旧文件再重新入队，且只发送附件、不重复发送仓库描述。免打扰期间只登记、结束后发送。
 - **失败重试**：下载失败每 10 分钟自动重试；非免打扰期间会在该订阅会话单独发送一条失败通知，免打扰期间静默重试不打扰用户。
 - **自动清理**：附件成功发送后立即删除服务器本地文件；退订或关闭下载推送时也会清理对应的待发送文件与状态，避免占用磁盘。
-- **大小限制**：超过 `download_max_file_mb` 的附件会跳过并在描述中提示，不进行下载。
+- **大小限制**：超过 `download_max_file_mb` 的附件不下载，改为在该会话单独发送一条提示（文件名、实际大小、上限）并直接附上 GitHub 下载地址，方便手动获取。
 - **日志**：扫描、登记下载、开始/完成下载、失败重试、合并条数与分批、文件发送与删除都会写入 AstrBot 日志（前缀 `[GitHubDynamics]`），可在 AstrBot 日志页或 `data/logs/astrbot.log` 查看。
 
 ## ‼️ 注意事项
@@ -137,7 +138,7 @@ gh subscribe AstrBotDevs/1
 
 - @ 提醒：需要在配置中开启 at_enable 并提供 username_qq 映射，否则推送消息中不会出现 @。
 
-- 长消息：`gh pushnow`、免打扰补发等汇总消息可能较长，插件会自动按 UTF-8 字节切分，单段不超过 4000 字节（约 1300 个汉字），段间间隔 0.8 秒；如果仍被平台拒绝，请稍后重试或减少订阅数量。
+- 长消息：`gh pushnow`、免打扰补发等汇总消息可能较长，插件会自动按 UTF-8 字节切分，单段不超过 4000 字节（约 1300 个汉字），段间间隔 0.8 秒；切分优先落在订阅分节处，每条消息从一个完整仓库开始，单个仓库内容过长时续段会带「（续）」标题；如果仍被平台拒绝，请稍后重试或减少订阅数量。
 
 ## ⁉️ 常见问题
 
