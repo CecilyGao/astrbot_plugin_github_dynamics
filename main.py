@@ -29,6 +29,8 @@ KV_DOWNLOAD_CURSOR_PREFIX = "ghd_dl_cursor_"
 # 免打扰结束检测间隔（秒），以及免打扰结束补发时单条消息的最大字符数
 DND_CHECK_INTERVAL = 30
 DND_CATCHUP_CHUNK_LIMIT = 3000
+MESSAGE_MAX_BYTES = 4000
+MESSAGE_PART_INTERVAL = 0.8
 
 DOWNLOAD_TICK_INTERVAL = 30
 DOWNLOAD_RETRY_INTERVAL = 600
@@ -67,7 +69,7 @@ def get_group_id_from_session(session: str) -> str:
     "astrbot_plugin_github_dynamics",
     "CecilyGao",
     "通过 GitHub API 监听用户动态、仓库(Issues/Commits/Releases)及组织项目动态，支持私有仓库，多会话独立订阅与定时推送",
-    "0.1.6",
+    "0.1.7",
     "https://github.com/CecilyGao/astrbot_plugin_github_dynamics",
 )
 class GitHubDynamicsPlugin(Star):
@@ -1039,6 +1041,37 @@ class GitHubDynamicsPlugin(Star):
             parts.append(current)
         return parts
 
+    @staticmethod
+    def _split_message_bytes(text: str, max_bytes: int = MESSAGE_MAX_BYTES) -> List[str]:
+        """按 UTF-8 字节数切分长消息，优先在行边界断开。
+
+        QQ 单条私聊文本有长度上限，超长时网关会直接返回 result=4 拒绝发送；
+        按字节切分比按字符更稳（中文一个字符占 3 字节）。
+        """
+        parts: List[str] = []
+        current = ""
+        for raw_line in text.splitlines(keepends=True):
+            line = raw_line
+            while len(line.encode("utf-8")) > max_bytes:
+                if current:
+                    parts.append(current)
+                    current = ""
+                buf = ""
+                for ch in line:
+                    if len((buf + ch).encode("utf-8")) > max_bytes:
+                        parts.append(buf)
+                        buf = ch
+                    else:
+                        buf += ch
+                line = buf
+            if current and len((current + line).encode("utf-8")) > max_bytes:
+                parts.append(current)
+                current = ""
+            current += line
+        if current:
+            parts.append(current)
+        return parts
+
     async def _dnd_tick(self, was_active: bool) -> bool:
         """检查一次免打扰状态；刚结束时立即统一获取并发送期间的更新。"""
         await self._detect_download_switch_change()
@@ -1940,8 +1973,32 @@ class GitHubDynamicsPlugin(Star):
 
     # ========================= 消息发送（唯一添加 的地方，并先清除旧表情） =========================
     async def _send_message_with_mentions(self, session: str, full_msg: str) -> bool:
+        if not full_msg or not full_msg.strip():
+            return True
+
+        parts = self._split_message_bytes(full_msg)
+        total = len(parts)
+        for index, part in enumerate(parts, 1):
+            chain = self._build_message_chain(part)
+            try:
+                await self.context.send_message(session, chain)
+            except Exception as e:
+                size = len(part.encode("utf-8"))
+                logger.error(
+                    f"[GitHubDynamics] 推送到 {session} 失败（第 {index}/{total} 段，"
+                    f"{size} 字节，全文 {len(full_msg.encode('utf-8'))} 字节）: {e}"
+                )
+                return False
+            if index < total:
+                await asyncio.sleep(MESSAGE_PART_INTERVAL)
+        if total > 1:
+            logger.info(f"[GitHubDynamics] 长消息已分 {total} 段发送到 {session}")
+        return True
+
+    def _build_message_chain(self, text: str) -> MessageChain:
+        """把一段文本构建成消息链，并在开启 at 时把 (login) 替换成 @。"""
         chain = MessageChain()
-        lines = full_msg.splitlines(keepends=True)
+        lines = text.splitlines(keepends=True)
 
         pattern = re.compile(r'（([a-zA-Z0-9](?:[a-zA-Z0-9]|-(?=[a-zA-Z0-9])){0,38})）')
 
@@ -1964,13 +2021,7 @@ class GitHubDynamicsPlugin(Star):
                 last_end = end
             if last_end < len(line):
                 chain.message(line[last_end:])
-
-        try:
-            await self.context.send_message(session, chain)
-            return True
-        except Exception as e:
-            logger.error(f"[GitHubDynamics] 推送到 {session} 失败: {e}")
-            return False
+        return chain
 
     # ========================= 强制获取最新动态（用于 pushnow） =========================
     async def _fetch_latest_entries_force(self, sub: Dict) -> List[Dict]:
@@ -2383,7 +2434,12 @@ class GitHubDynamicsPlugin(Star):
         if msg_list:
             full_msg = "\n\n".join(msg_list)
             full_msg = self._ensure_blank_between_sections(full_msg)
-            await self._send_message_with_mentions(session, full_msg)
+            ok = await self._send_message_with_mentions(session, full_msg)
+            if not ok:
+                yield event.plain_result(
+                    "❌ 推送失败：消息可能被平台风控或长度限制拦截，"
+                    "请稍后重试；也可用 gh check 单独查询某个目标。"
+                )
         else:
             yield event.plain_result("✅ 所有订阅均无最新动态。")
 
@@ -2476,7 +2532,7 @@ class GitHubDynamicsPlugin(Star):
 
     async def _cmd_help(self, event: AstrMessageEvent):
         help_text = (
-            "📦 GitHub Dynamics 插件 v0.1.6\n"
+            "📦 GitHub Dynamics 插件 v0.1.7\n"
             "命令格式：gh 子命令 [参数]\n\n"
             "可用子命令：\n"
             "👉subscribe 目标    - 订阅目标\n"
@@ -2496,9 +2552,7 @@ class GitHubDynamicsPlugin(Star):
             "- gh subscribe CecilyGao/astrbot_plugin_github_dynamics:issues,commits\n"
             "- gh subscribe facebook/react:releases\n"
             "- gh subscribe AstrBotDevs/1\n"
-            "免打扰：可在插件设置中配置固定时段（如 23:00-08:00），期间暂停推送，结束后统一获取更新；下载在免打扰期间照常进行，结束后按发布时间顺序发送。\n"
-            "下载推送：全局开关只控制附件，仍需用 gh download 按仓库开启；已开启下载的仓库不再发普通 Releases 文本，改由下载队列按发布时间顺序发送「仓库描述 + 文件」（单条也先描述后文件）；附件使用原始文件名；同一仓库被多个会话订阅时各自下载发送；同一会话多个更新会合并，超过后台条数阈值按合并数量与间隔分批；关闭全局总开关会立即删除待发送附件且不补发；下载失败每 10 分钟重试，免打扰期间静默；下载遵循「每次最多推送条目数」，超出时每轮只下载 1 个 Release（后台「下载超限时的选取方式」可选最新 N 个或最早 N 个中最新者，更新的留到下一轮，最早模式下推送末尾会提示剩余未推送条数）。如需补发该仓库最近一条 Release，可执行 gh redownload 序号。\n"
-            "数据来源：GitHub API"
+            "\n数据来源：GitHub API"
         )
         yield event.plain_result(help_text)
 
